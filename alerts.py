@@ -1,60 +1,129 @@
-# =============================================
-#   ALERTS.PY — Bernie's Stock-Trader App
-#   Price Alert System
-#   Always Moving Forward 💪
-# =============================================
+"""Price alerts against buy price.
 
-import yfinance as yf
-from portfolio import portfolio
+Up 10% or more is a big-gainer alert. Down 5% or more is a watch alert.
+Smaller gains are "holding steady". A flat or smaller loss is still listed on
+the watch list, which is the historical behavior of this script.
+"""
 
-# Alert thresholds
-UP_THRESHOLD = 10      # Alert if up 10% or more
-DOWN_THRESHOLD = -5    # Alert if down 5% or more
+from __future__ import annotations
 
-print("=" * 50)
-print("           PRICE ALERTS")
-print("=" * 50)
+from portfolio import percent_change, portfolio
+from quotes import QuoteError, fetch_last_price
 
-big_gainers = []
-watching = []
-steady = []
+UP_THRESHOLD = 10
+DOWN_THRESHOLD = -5
 
-for stock, data in portfolio.items():
-    ticker = yf.Ticker(stock)
-    current_price = round(ticker.fast_info['last_price'], 2)
-    buy_price = data["buy_price"]
-    pct_change = round(((current_price - buy_price) / buy_price) * 100, 2)
 
-    print(f"\n{stock}")
-    print(f"  Buy Price:     ${buy_price}")
-    print(f"  Current Price: ${current_price}")
-    print(f"  Change:        {'+' if pct_change >= 0 else ''}{pct_change}%")
+def classify_change(pct_change, up: float = UP_THRESHOLD, down: float = DOWN_THRESHOLD):
+    """Return ``(category, message)`` for an already-rounded percent change."""
+    pct = float(pct_change)
+    if pct >= up:
+        return "gainer", f"🚀 UP {pct}% — Consider Covered Call or Taking Profits"
+    if pct <= down:
+        return "watch", f"⚠️  DOWN {pct}% — Watch Closely"
+    if pct > 0:
+        return "steady", f"🟢 UP {pct}% — Holding Steady"
+    return "watch", f"🔴 DOWN {pct}% — Monitor Position"
 
-    if pct_change >= UP_THRESHOLD:
-        alert = f"🚀 UP {pct_change}% — Consider Covered Call or Taking Profits"
-        big_gainers.append(stock)
-    elif pct_change <= DOWN_THRESHOLD:
-        alert = f"⚠️  DOWN {pct_change}% — Watch Closely"
-        watching.append(stock)
-    elif pct_change > 0:
-        alert = f"🟢 UP {pct_change}% — Holding Steady"
-        steady.append(stock)
-    else:
-        alert = f"🔴 DOWN {pct_change}% — Monitor Position"
-        watching.append(stock)
 
-    print(f"  Alert:         {alert}")
-    print("-" * 50)
+def evaluate_position(symbol: str, buy_price, current_price, up: float = UP_THRESHOLD, down: float = DOWN_THRESHOLD) -> dict:
+    price = round(float(current_price), 2)
+    if price <= 0:
+        raise ValueError(f"{symbol} price must be positive")
+    pct = percent_change(price, buy_price)
+    category, message = classify_change(pct, up, down)
+    signed = f"{'+' if pct >= 0 else ''}{pct}%"
+    return {
+        "symbol": symbol,
+        "buy_price": buy_price,
+        "current_price": price,
+        "pct_change": pct,
+        "signed_change": signed,
+        "category": category,
+        "message": message,
+    }
 
-# Summary
-print(f"\n📊 ALERT SUMMARY")
-print("=" * 50)
-if big_gainers:
-    print(f"🚀 Big Gainers:  {', '.join(big_gainers)}")
-if watching:
-    print(f"⚠️  Watch List:   {', '.join(watching)}")
-if steady:
-    print(f"🟢 Holding Steady: {', '.join(steady)}")
-if not big_gainers and not watching:
-    print("✅ All positions within normal range")
-print("=" * 50)
+
+def build_alerts(holdings: dict, prices: dict, up: float = UP_THRESHOLD, down: float = DOWN_THRESHOLD) -> dict:
+    rows = []
+    errors = []
+    for symbol, data in holdings.items():
+        price = prices.get(symbol)
+        if price is None:
+            errors.append({"symbol": symbol, "error": "no price"})
+            continue
+        try:
+            rows.append(evaluate_position(symbol, data["buy_price"], price, up, down))
+        except (KeyError, TypeError, ValueError) as exc:
+            errors.append({"symbol": symbol, "error": str(exc)})
+    buckets = {"gainer": [], "watch": [], "steady": []}
+    for row in rows:
+        buckets[row["category"]].append(row["symbol"])
+    return {"rows": rows, "errors": errors, "buckets": buckets, "up": up, "down": down}
+
+
+def render_alerts(report: dict) -> str:
+    lines = ["=" * 50, "           PRICE ALERTS", "=" * 50]
+    for row in report["rows"]:
+        lines.extend(
+            [
+                "",
+                str(row["symbol"]),
+                f"  Buy Price:     ${row['buy_price']}",
+                f"  Current Price: ${row['current_price']}",
+                f"  Change:        {row['signed_change']}",
+                f"  Alert:         {row['message']}",
+                "-" * 50,
+            ]
+        )
+    for error in report["errors"]:
+        lines.extend(
+            [
+                "",
+                str(error["symbol"]),
+                f"  Alert:         ❌ {error['error']}",
+                "-" * 50,
+            ]
+        )
+
+    buckets = report["buckets"]
+    lines.extend(["", "📊 ALERT SUMMARY", "=" * 50])
+    if buckets["gainer"]:
+        lines.append(f"🚀 Big Gainers:  {', '.join(buckets['gainer'])}")
+    if buckets["watch"]:
+        lines.append(f"⚠️  Watch List:   {', '.join(buckets['watch'])}")
+    if buckets["steady"]:
+        lines.append(f"🟢 Holding Steady: {', '.join(buckets['steady'])}")
+    if not buckets["gainer"] and not buckets["watch"]:
+        lines.append("✅ All positions within normal range")
+    lines.append("=" * 50)
+    return "\n".join(lines)
+
+
+def collect_prices(holdings: dict, fetcher=fetch_last_price) -> dict:
+    prices = {}
+    for symbol in holdings:
+        try:
+            prices[symbol] = fetcher(symbol)
+        except QuoteError:
+            prices[symbol] = None
+    return prices
+
+
+def main(holdings: dict | None = None, prices: dict | None = None, fetcher=fetch_last_price) -> int:
+    holdings = portfolio if holdings is None else holdings
+    try:
+        if prices is None:
+            prices = collect_prices(holdings, fetcher)
+        report = build_alerts(holdings, prices)
+    except (TypeError, ValueError) as exc:
+        print(exc)
+        return 1
+    print(render_alerts(report))
+    if holdings and not report["rows"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

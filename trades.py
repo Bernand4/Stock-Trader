@@ -1,41 +1,103 @@
-# =============================================
-#   TRADES.PY — Bernie's Stock-Trader App
-#   Trade History Log
-#   Always Moving Forward 💪
-# =============================================
+"""Trade history log.
+
+The file used to end before the net-cash line was printed. The summary now
+includes that net figure: sells plus covered-call premium, minus buys.
+"""
+
+from __future__ import annotations
 
 from portfolio import trades
 
-print("=" * 60)
-print("            TRADE HISTORY LOG")
-print("=" * 60)
-print(f"{'Date':<12} {'Type':<14} {'Stock':<7} {'Shares':<8} {'Price':<8} {'Total'}")
-print("-" * 60)
 
-total_bought = 0
-total_sold = 0
-total_premium = 0
+def line_total(trade: dict) -> float:
+    if "shares" not in trade or "price" not in trade:
+        raise KeyError("trade requires shares and price")
+    try:
+        shares = float(trade["shares"])
+        price = float(trade["price"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("shares and price must be numbers") from exc
+    if shares < 0 or price < 0:
+        raise ValueError("shares and price must be non-negative")
+    return round(shares * price, 2)
 
-for trade in trades:
-    total = round(trade["shares"] * trade["price"], 2)
-    print(f"{trade['date']:<12} {trade['type']:<14} {trade['stock']:<7} {trade['shares']:<8} ${trade['price']:<7} ${total}")
 
-    if trade["type"] == "BUY":
-        total_bought += total
-    elif trade["type"] == "SELL":
-        total_sold += total
-    elif trade["type"] == "COVERED CALL":
-        total_premium += total
+def summarize_trades(trade_rows) -> dict:
+    bought = 0.0
+    sold = 0.0
+    premium = 0.0
+    counts = {"BUY": 0, "SELL": 0, "COVERED CALL": 0}
+    unknown = []
+    rows = []
+    for trade in trade_rows:
+        total = line_total(trade)
+        kind = str(trade.get("type", "")).upper()
+        rows.append({**trade, "type": kind, "total": total})
+        if kind == "BUY":
+            bought += total
+            counts[kind] += 1
+        elif kind == "SELL":
+            sold += total
+            counts[kind] += 1
+        elif kind == "COVERED CALL":
+            premium += total
+            counts[kind] += 1
+        else:
+            unknown.append({**trade, "total": total})
+    return {
+        "rows": rows,
+        "total_bought": round(bought, 2),
+        "total_sold": round(sold, 2),
+        "total_premium": round(premium, 2),
+        "net_cash_flow": round(sold + premium - bought, 2),
+        "trading_cash_flow": round(sold - bought, 2),
+        "counts": counts,
+        "unknown": unknown,
+    }
 
-print("-" * 60)
 
-# Summary
-net_cash_flow = round(total_sold + total_premium - total_bought, 2)
-cash_direction = "🟢" if net_cash_flow >= 0 else "🔴"
+def render_trades(report: dict) -> str:
+    lines = [
+        "=" * 60,
+        "            TRADE HISTORY LOG",
+        "=" * 60,
+        f"{'Date':<12} {'Type':<14} {'Stock':<7} {'Shares':<8} {'Price':<8} {'Total'}",
+        "-" * 60,
+    ]
+    for row in report["rows"]:
+        lines.append(
+            f"{row['date']:<12} {row['type']:<14} {row['stock']:<7} "
+            f"{row['shares']:<8} ${row['price']:<7} ${row['total']}"
+        )
+    direction = "🟢" if report["net_cash_flow"] >= 0 else "🔴"
+    lines.extend(
+        [
+            "-" * 60,
+            "",
+            "📊 TRADE SUMMARY",
+            "=" * 60,
+            f"TOTAL INVESTED:           ${report['total_bought']}",
+            f"TOTAL SOLD:               ${report['total_sold']}",
+            f"TOTAL PREMIUM COLLECTED:  ${report['total_premium']}",
+            f"NET CASH FLOW:            {direction} ${report['net_cash_flow']}",
+        ]
+    )
+    if report["unknown"]:
+        labels = ", ".join(str(row.get("type", "?")) for row in report["unknown"])
+        lines.append(f"UNRECOGNIZED TYPES:       {labels}")
+    return "\n".join(lines)
 
-print(f"\n📊 TRADE SUMMARY")
-print("=" * 60)
-print(f"TOTAL INVESTED:           ${round(total_bought, 2)}")
-print(f"TOTAL SOLD:               ${round(total_sold, 2)}")
-print(f"TOTAL PREMIUM COLLECTED:  ${round(total_premium, 2)}")
-print
+
+def main(trade_rows=None) -> int:
+    trade_rows = trades if trade_rows is None else trade_rows
+    try:
+        report = summarize_trades(trade_rows)
+    except (KeyError, TypeError, ValueError) as exc:
+        print(exc)
+        return 1
+    print(render_trades(report))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
