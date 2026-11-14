@@ -63,6 +63,18 @@ def test_no_price_raises():
         fetch_last_price("CIFR", _factory(ticker))
 
 
+def test_provider_chatter_stays_off_the_console(capsys):
+    def noisy(symbol):
+        print("HTTP Error 404: leaked")
+        raise TimeoutError("down")
+
+    with pytest.raises(QuoteError):
+        fetch_last_price("CBAS", noisy)
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "leaked" not in captured.err
+
+
 def test_factory_failure_raises_quote_error():
     def broken(symbol):
         raise TimeoutError("network down")

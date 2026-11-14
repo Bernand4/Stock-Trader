@@ -5,6 +5,8 @@ Prices come from Yahoo Finance through yfinance. No API key is required.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import math
 
 import yfinance as yf
@@ -69,19 +71,22 @@ def fetch_last_price(symbol: str, ticker_factory=None) -> float:
     """
     cleaned = normalize_symbol(symbol)
     factory = yf.Ticker if ticker_factory is None else ticker_factory
-    try:
-        ticker = factory(cleaned)
-    except QuoteError:
-        raise
-    except Exception as exc:
-        raise QuoteError(f"Failed to fetch {cleaned}: {exc}") from exc
-
-    for reader in (_fast_price, _info_price):
+    # yfinance writes HTTP failures to the console. Keep that chatter out of
+    # the report; the caller gets a QuoteError instead.
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         try:
-            raw = reader(ticker)
-        except Exception:
-            raw = None
-        price = _as_price(raw, cleaned)
-        if price is not None:
-            return price
+            ticker = factory(cleaned)
+        except QuoteError:
+            raise
+        except Exception as exc:
+            raise QuoteError(f"Failed to fetch {cleaned}: {exc}") from exc
+
+        for reader in (_fast_price, _info_price):
+            try:
+                raw = reader(ticker)
+            except Exception:
+                raw = None
+            price = _as_price(raw, cleaned)
+            if price is not None:
+                return price
     raise QuoteError(f"No price returned for {cleaned}")

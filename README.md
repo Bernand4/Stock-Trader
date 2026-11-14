@@ -14,7 +14,7 @@ do not use it.
 | File | What it does |
 |------|----------------|
 | `portfolio.py` | Holdings, trade history, dividend goal ($25/month), and the 100-share covered-call minimum. Running it prints the book. `portfolio` is both accounts combined. |
-| `dashboard.py` | Full report: each account, covered calls, dividend goal, and the trade journal. A failed quote is valued at its buy price. |
+| `dashboard.py` | Full report. Opens with value, cost, gain, dividend progress, account mix, and best/worst positions, then one table per account. A failed quote is marked `est.` and valued at its buy price; other symbols still price normally. |
 | `tracker.py` | Live gain and loss for the combined book. Stops if any quote fails, so the total is not a partial sum. |
 | `screener.py` | Covered calls. Eligible at 100 shares. Suggested strike is 10% above the price. Premium estimate is 2% of the share price. |
 | `alerts.py` | Compares the last price with cost. Up 10% or more, or down 5% or more, is called out. A flat or smaller loss is still listed to watch. |
@@ -52,6 +52,18 @@ pip install -r requirements.txt
 ```
 
 `requirements.txt` lists yfinance (quotes) and pytest (the offline test suite).
+
+## Dashboard
+
+`python dashboard.py` prints the snapshot first, then each account as a table
+with allocation and dividend income. Covered-call premiums are an estimate of
+2% of the share price, not a live option quote. The trade journal, including
+the AAOI note, stays at the bottom.
+
+If Yahoo Finance does not return a price, that row uses the buy price and is
+labeled `est.` The reason is printed under the header. One failed symbol does
+not drop the rest of the book. A holding or trade row that cannot be read is
+skipped and named in the report.
 
 ## Run
 
