@@ -16,8 +16,8 @@ do not use it.
 | `portfolio.py` | Holdings, trade history, dividend goal ($25/month), and the 100-share covered-call minimum. Running it prints the book. `portfolio` is both accounts combined. |
 | `dashboard.py` | Full report. Opens with value, cost, gain, dividend progress, account mix, and best/worst positions, then one table per account. A failed quote is marked `est.` and valued at its buy price; other symbols still price normally. |
 | `tracker.py` | Live gain and loss for the combined book. Stops if any quote fails, so the total is not a partial sum. |
-| `screener.py` | Covered calls. Eligible at 100 shares. Suggested strike is 10% above the price. Premium estimate is 2% of the share price. |
-| `alerts.py` | Compares the last price with cost. Up 10% or more, or down 5% or more, is called out. A flat or smaller loss is still listed to watch. |
+| `screener.py` | Covered calls. Defaults: 100 shares, strike 10% above the price, premium estimate 2%. Optional minimum price and dividend. Flags or environment variables change the rules. |
+| `alerts.py` | One alert per symbol. Up 10% or more, or down 5% or more, by default. Smaller moves are shown once and are not copied onto the watch list. |
 | `dividends.py` | Annual, quarterly, and monthly income from the dividends stored on each holding, versus the $25 monthly goal. |
 | `trades.py` | Trade log. Net cash flow is sells plus covered-call premium, minus buys. |
 | `quotes.py` | Shared quote lookup used by the live scripts. |
@@ -78,6 +78,31 @@ python dividends.py
 python trades.py
 python portfolio.py
 ```
+
+## Screener and alerts
+
+Defaults match the original rules. A flag wins over an environment variable,
+and an environment variable wins over the default.
+
+```bash
+python screener.py --min-shares 50 --strike-buffer 1.05 --premium-rate 0.015 --min-price 5 --min-annual-dividend 1
+python alerts.py --up 8 --down -3
+```
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SCREEN_MIN_SHARES` | 100 | Shares required for a covered call |
+| `SCREEN_STRIKE_BUFFER` | 1.10 | Suggested strike as a multiple of the price |
+| `SCREEN_PREMIUM_RATE` | 0.02 | Estimated premium as a fraction of the price |
+| `SCREEN_MIN_PRICE` | unset | Also require the price to be at least this |
+| `SCREEN_MIN_ANNUAL_DIVIDEND` | unset | Also require the stored annual dividend per share |
+| `ALERT_UP_THRESHOLD` | 10 | Percent gain that raises an alert |
+| `ALERT_DOWN_THRESHOLD` | -5 | Percent loss that raises an alert |
+
+Each symbol is screened or alerted once. A repeated symbol is named as a
+duplicate and skipped. Alerts already listed in a `suppress` set are not
+emitted again. A bad holding or a missing price is reported, and the rest of
+the book still runs.
 
 ## Tests
 
