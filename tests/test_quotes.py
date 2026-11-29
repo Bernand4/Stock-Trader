@@ -1,6 +1,11 @@
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import pytest
 
-from quotes import QuoteError, fetch_last_price, normalize_symbol
+from quotes import CLOSE_SOURCE, QuoteError, fetch_closing_quote, fetch_last_price, normalize_symbol
+
+ET = ZoneInfo("America/New_York")
 
 
 class _Ticker:
@@ -81,3 +86,145 @@ def test_factory_failure_raises_quote_error():
 
     with pytest.raises(QuoteError, match="Failed to fetch"):
         fetch_last_price("SCHD", broken)
+
+
+class _HistoryTicker:
+    """Daily bars only. Touching a last price or info quote is a test failure."""
+
+    def __init__(self, bars, seen=None):
+        self._bars = bars
+        self.seen = seen
+
+    @property
+    def fast_info(self):
+        raise AssertionError("closing quote must not read last price")
+
+    @property
+    def info(self):
+        raise AssertionError("closing quote must not read info prices")
+
+    def history(self, *args, **kwargs):
+        if self.seen is not None:
+            self.seen.append(kwargs)
+        return self._bars
+
+
+def _history_factory(ticker):
+    return lambda symbol: ticker
+
+
+def _bar(year, month, day, hour=0, price=10.0, tz=ET):
+    return (datetime(year, month, day, hour, tzinfo=tz), price)
+
+
+def test_closing_quote_returns_close_source_and_bar_time():
+    seen = []
+    ticker = _HistoryTicker([_bar(2026, 11, 26, price=10.126)], seen)
+    quote = fetch_closing_quote(
+        " schd ",
+        _history_factory(ticker),
+        now=datetime(2026, 11, 27, 16, 44, tzinfo=ET),
+    )
+    assert quote["symbol"] == "SCHD"
+    assert quote["close"] == 10.13
+    assert quote["source"] == CLOSE_SOURCE
+    assert quote["time"] == datetime(2026, 11, 26, 0, 0, tzinfo=ET)
+    assert seen[0]["interval"] == "1d"
+    assert seen[0]["auto_adjust"] is False
+
+
+def test_closing_quote_ignores_last_price_and_previous_close():
+    ticker = _HistoryTicker([_bar(2026, 11, 26, price=10.0)])
+    quote = fetch_closing_quote("AAA", _history_factory(ticker), now=datetime(2026, 11, 27, 17, 0, tzinfo=ET))
+    assert quote["close"] == 10.0
+    assert quote["source"] == "yfinance history Close"
+
+
+def test_empty_history_is_not_filled_from_last_or_previous_close():
+    ticker = _HistoryTicker([])
+    with pytest.raises(QuoteError, match="No closing quote"):
+        fetch_closing_quote("AAA", _history_factory(ticker), now=datetime(2026, 11, 27, 17, 0, tzinfo=ET))
+
+
+def test_same_day_bar_before_the_close_is_not_a_close():
+    bars = [
+        _bar(2026, 11, 26, price=10.0),
+        _bar(2026, 11, 27, price=99.0),
+    ]
+    ticker = _HistoryTicker(bars)
+    before = fetch_closing_quote("AAA", _history_factory(ticker), now=datetime(2026, 11, 27, 15, 59, tzinfo=ET))
+    after = fetch_closing_quote("AAA", _history_factory(ticker), now=datetime(2026, 11, 27, 16, 0, tzinfo=ET))
+    assert before["close"] == 10.0
+    assert before["time"].hour == 0
+    assert after["close"] == 99.0
+
+
+def test_only_an_unfinished_session_raises():
+    ticker = _HistoryTicker([_bar(2026, 11, 27, price=99.0)])
+    with pytest.raises(QuoteError, match="No closing quote"):
+        fetch_closing_quote("AAA", _history_factory(ticker), now=datetime(2026, 11, 27, 15, 0, tzinfo=ET))
+
+
+def test_nan_zero_and_future_bars_are_skipped():
+    utc = ZoneInfo("UTC")
+    bars = [
+        _bar(2026, 11, 25, price=8.0),
+        _bar(2026, 11, 26, price=float("nan")),
+        _bar(2026, 11, 26, hour=12, price=0),
+        (datetime(2026, 11, 27, 3, 0, tzinfo=utc), 11.5),
+        _bar(2026, 11, 28, price=50.0),
+    ]
+    ticker = _HistoryTicker(bars)
+    quote = fetch_closing_quote("AAA", _history_factory(ticker), now=datetime(2026, 11, 27, 18, 0, tzinfo=ET))
+    assert quote["close"] == 11.5
+    assert quote["time"] == datetime(2026, 11, 26, 22, 0, tzinfo=ET)
+
+
+def test_dataframe_close_column_is_read_without_a_last_price():
+    pandas = pytest.importorskip("pandas")
+    index = pandas.to_datetime(["2026-11-26", "2026-11-27"]).tz_localize(ET)
+    frame = pandas.DataFrame({"Close": [4.2, 99.0], "Open": [4.0, 4.2]}, index=index)
+    ticker = _HistoryTicker(frame)
+    quote = fetch_closing_quote("AAA", _history_factory(ticker), now=datetime(2026, 11, 28, 9, 0, tzinfo=ET))
+    assert quote["close"] == 99.0
+    assert quote["source"] == CLOSE_SOURCE
+
+
+def test_history_without_a_close_column_raises():
+    class _Frame:
+        columns = ["Open"]
+
+        def __getitem__(self, key):
+            raise AssertionError(key)
+
+    ticker = _HistoryTicker(_Frame())
+    with pytest.raises(QuoteError, match="no Close column"):
+        fetch_closing_quote("AAA", _history_factory(ticker), now=datetime(2026, 11, 27, 17, 0, tzinfo=ET))
+
+
+def test_old_bar_does_not_need_an_injected_clock():
+    ticker = _HistoryTicker([_bar(2020, 1, 2, price=15.5)])
+    quote = fetch_closing_quote("BRK.B", _history_factory(ticker))
+    assert quote["close"] == 15.5
+    assert quote["symbol"] == "BRK.B"
+
+
+def test_closing_quote_swallows_provider_chatter(capsys):
+    class _Noisy:
+        def history(self, *args, **kwargs):
+            print("HTTP Error 404: leaked")
+            raise TimeoutError("down")
+
+    with pytest.raises(QuoteError, match="No closing quote"):
+        fetch_closing_quote("CBAS", lambda symbol: _Noisy())
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "leaked" not in captured.err
+
+
+def test_closing_factory_failure_raises_quote_error():
+    def broken(symbol):
+        raise TimeoutError("network down")
+
+    with pytest.raises(QuoteError, match="Failed to fetch"):
+        fetch_closing_quote("SCHD", broken)
