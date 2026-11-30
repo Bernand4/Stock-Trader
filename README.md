@@ -20,7 +20,8 @@ do not use it.
 | `alerts.py` | One alert per symbol. Up 10% or more, or down 5% or more, by default. Smaller moves are shown once and are not copied onto the watch list. |
 | `dividends.py` | Annual, quarterly, and monthly income from the dividends stored on each holding, versus the $25 monthly goal. |
 | `trades.py` | Trade log. Net cash flow is sells plus covered-call premium, minus buys. |
-| `quotes.py` | Shared quote lookup used by the live scripts. |
+| `quotes.py` | Shared quote lookup used by the live scripts. `fetch_last_price` is the latest price. `fetch_closing_quote` is the daily close, with its source and time. |
+| `paper.py` | Paper journal only. Marks open paper longs when a closing quote crosses the stop or target, then prints a scorecard. Dry-run unless `--write`. Does not place orders. |
 
 ## Holdings
 
@@ -77,7 +78,33 @@ python alerts.py
 python dividends.py
 python trades.py
 python portfolio.py
+python paper.py --dry-run
 ```
+
+## Paper journal
+
+`paper.py` checks a paper journal. It does not connect to a broker and it cannot submit an order.
+
+The live journal is not in this repo. Pass a CSV path or set `PAPER_JOURNAL`. If neither is set, the script looks at `/workspace/markets/journal/trade-journal.csv`. A missing file or a header-only CSV prints an empty scorecard.
+
+```bash
+python paper.py --dry-run
+python paper.py /path/to/trade-journal.csv --dry-run
+PAPER_JOURNAL=/path/to/trade-journal.csv python paper.py --write
+```
+
+Closing prices come from `quotes.fetch_closing_quote`: the Yahoo Finance daily `Close`, with the bar time and the source `yfinance history Close`. A last price or `previousClose` is not labeled as a close. Before 16:00 ET, today's daily bar is skipped because it is still the live print. If no completed close comes back, that row is left unchanged and the report says the quote failed.
+
+For a `PAPER` row with `SIDE` `BUY` or `SELL` (a long, not a short) and `STATUS` `OPEN`:
+
+- a completed close at or below `STOP` writes `STATUS=STOP`
+- a completed close at or above `TARGET` writes `STATUS=TARGET`
+
+`EXIT_PRICE` is that close, not a fill at the stop or target. `RESULT_$` and `RESULT_%` use the close, the row's `ENTRY`, and `SHARES`. `LESSON`, `ENTRY`, and the other entry columns are left as they were. `REAL-LOGGED` rows are records only and are not marked. `IDEA` rows are not open positions.
+
+The scorecard shows win rate, average win, average loss, best and worst closed ideas, and P/L by the `IDEA` column (the journal has no separate theme field). Open P/L is an unrealized mark from the close. It is printed and not written as an exit. Both are shown against the $10,000 pretend capital.
+
+The report flags rule breaks and does not add or delete rows to force compliance: $10,000 pretend capital, max 1% risk, max 5 open paper positions, long only, no leverage, no shorting, no options. `MODE` must be `PAPER` or `REAL-LOGGED`. An already-open paper long is still marked from the close when a stop or target is actually crossed. Shorts, options, and `REAL-LOGGED` rows are not marked.
 
 ## Screener and alerts
 
