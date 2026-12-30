@@ -4,6 +4,7 @@ MODULES = [
     "alerts",
     "dashboard",
     "dividends",
+    "news",
     "paper",
     "portfolio",
     "quotes",

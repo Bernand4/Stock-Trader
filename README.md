@@ -22,6 +22,7 @@ do not use it.
 | `trades.py` | Trade log. Net cash flow is sells plus covered-call premium, minus buys. |
 | `quotes.py` | Shared quote lookup used by the live scripts. `fetch_last_price` is the latest price. `fetch_closing_quote` is the daily close, with its source and time. |
 | `paper.py` | Paper journal only. Marks open paper longs when a closing quote crosses the stop or target, then prints a scorecard. Dry-run unless `--write`. Does not place orders. |
+| `news.py` | Ideas only. Pulls free RSS headlines, optionally scores them with an LLM, and writes suggestions to `news-ideas.csv`. Does not place orders and does not write `trade-journal.csv`. |
 
 ## Holdings
 
@@ -79,6 +80,7 @@ python dividends.py
 python trades.py
 python portfolio.py
 python paper.py --dry-run
+python news.py --dry-run
 ```
 
 ## Paper journal
@@ -105,6 +107,49 @@ For a `PAPER` row with `SIDE` `BUY` or `SELL` (a long, not a short) and `STATUS`
 The scorecard shows win rate, average win, average loss, best and worst closed ideas, and P/L by the `IDEA` column (the journal has no separate theme field). Open P/L is an unrealized mark from the close. It is printed and not written as an exit. Both are shown against the $10,000 pretend capital.
 
 The report flags rule breaks and does not add or delete rows to force compliance: $10,000 pretend capital, max 1% risk, max 5 open paper positions, long only, no leverage, no shorting, no options. `MODE` must be `PAPER` or `REAL-LOGGED`. An already-open paper long is still marked from the close when a stop or target is actually crossed. Shorts, options, and `REAL-LOGGED` rows are not marked.
+
+## News headline ideas
+
+`news.py` is a manual command. It pulls free public RSS headlines, shows how
+old each one is, and can ask an LLM to score them into ticker / UP or DOWN /
+reason rows. It does not place orders, does not connect to a broker, and does
+not write `trade-journal.csv`. A scored row is a suggestion only. A paper
+entry still goes through the normal process: the 1% risk check,
+ENTRY/STOP/TARGET/SIZE/RISK % fields, and the owner's yes.
+
+The default ideas file is `/workspace/markets/journal/news-ideas.csv`. Pass a
+path or set `NEWS_IDEAS`. The command refuses `trade-journal.csv`.
+
+```bash
+python news.py --dry-run
+python news.py --ideas /path/to/news-ideas.csv --dry-run
+python news.py --export-headlines /tmp/headlines.json --dry-run
+python news.py --scores-json /tmp/scores.json --ideas /path/to/news-ideas.csv
+NEWS_IDEAS=/path/to/news-ideas.csv python news.py
+```
+
+Feeds, checked on 30 Dec 2026: MarketWatch Top Stories, CNBC Top News, CNBC
+Finance, and Yahoo Finance S&P 500 headlines. A feed that fails is named in
+the report. The other feeds still run. Free feeds can be 15 or more minutes
+behind. Age is measured at scoring time. AI summaries can be wrong.
+
+LLM scoring reads a key only from the environment, in this order:
+`LLM_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `GROK_API_KEY`. Optional
+`LLM_API_BASE` and `LLM_MODEL` override the OpenAI-compatible endpoint and
+model. The key is never printed. If no key is set, the command lists the
+headlines unscored and does not invent scores or fall back to a keyword
+rule. Export the headlines as JSON, score them elsewhere, then import that
+JSON with `--scores-json`. Imported and model scores are checked against the
+same schema. A malformed item is dropped and named.
+
+When scores exist, each idea gets a price-confirmation cell from Yahoo
+hourly closes (`yfinance history 1h Close`): UP needs at least +0.1% over
+the last hour, DOWN needs at least -0.1%. If the hour check cannot be done,
+the cell says so. A completed daily close may be shown with its source and
+time, and is not treated as a last-hour move. No price is invented.
+
+Limits: headlines and summaries only, not full articles; delayed public
+feeds; model output can be wrong; no scheduler; no order path.
 
 ## Screener and alerts
 
@@ -133,7 +178,7 @@ the book still runs.
 
 ## Tests
 
-The tests mock quote lookups and do not need a network connection.
+The tests mock quote lookups, RSS fetches, and LLM replies. They do not need a network connection.
 
 ```bash
 python -m pytest
@@ -141,6 +186,7 @@ python -m pytest
 
 ## Secrets
 
-Do not commit API keys, tokens, or `.env` files. This project does not read a
-market-data key. If a script later needs one, read it from an environment
-variable and keep the value off git. `.gitignore` already ignores `.env`.
+Do not commit API keys, tokens, or `.env` files. Quote scripts do not read a
+market-data key. `news.py` reads an LLM key only from `LLM_API_KEY`,
+`OPENAI_API_KEY`, `XAI_API_KEY`, or `GROK_API_KEY`, and never prints it.
+Keep those values off git. `.gitignore` already ignores `.env`.
