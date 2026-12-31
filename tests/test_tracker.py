@@ -5,10 +5,10 @@ from tracker import build_tracker, collect_prices, main, position_row, render_tr
 
 
 def test_position_math():
-    row = position_row("SCHD", {"shares": 186.14, "buy_price": 27.08}, 30)
-    assert row["position_value"] == 5584.2
-    assert row["gain_loss"] == 543.53
-    assert row["percent_change"] == 10.78
+    row = position_row("EXAMP", {"shares": 10, "buy_price": 10}, 12)
+    assert row["position_value"] == 120
+    assert row["gain_loss"] == 20
+    assert row["percent_change"] == 20
 
 
 def test_totals_sum_rounded_rows():

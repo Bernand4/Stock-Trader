@@ -15,7 +15,7 @@ import argparse
 import os
 import sys
 
-from portfolio import percent_change, portfolio
+from portfolio import HoldingsError, load_book, percent_change, portfolio
 from quotes import QuoteError, fetch_last_price, normalize_symbol
 
 UP_THRESHOLD = 10.0
@@ -145,8 +145,8 @@ def build_alerts(holdings, prices: dict, up=None, down=None, suppress=None, envi
         if not isinstance(data, dict):
             errors.append({"symbol": cleaned, "error": "holding must be a dict"})
             continue
-        if "buy_price" not in data:
-            errors.append({"symbol": cleaned, "error": "missing buy_price"})
+        if "buy_price" not in data or data.get("buy_price") is None:
+            errors.append({"symbol": cleaned, "error": "cost unknown"})
             continue
         try:
             buy = float(data["buy_price"])
@@ -252,11 +252,11 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Price alerts against buy price", exit_on_error=False)
     parser.add_argument("--up", type=float, default=None)
     parser.add_argument("--down", type=float, default=None)
+    parser.add_argument("--holdings", default=None, help="Path to the local holdings JSON file")
     return parser
 
 
 def main(holdings=None, prices: dict | None = None, fetcher=fetch_last_price, argv=(), environ: dict | None = None) -> int:
-    holdings = portfolio if holdings is None else holdings
     use_env = environ if environ is not None else (os.environ if argv is None else None)
     try:
         args = _parser().parse_args(None if argv is None else list(argv))
@@ -264,9 +264,14 @@ def main(holdings=None, prices: dict | None = None, fetcher=fetch_last_price, ar
         print(exc, file=sys.stderr)
         return 2
     try:
+        if holdings is None:
+            holdings = load_book(args.holdings, use_env)["portfolio"]
         if prices is None:
             prices = collect_prices(holdings, fetcher)
         report = build_alerts(holdings, prices, up=args.up, down=args.down, environ=use_env)
+    except HoldingsError as exc:
+        print(exc)
+        return 1
     except ThresholdError as exc:
         print(exc, file=sys.stderr)
         return 2

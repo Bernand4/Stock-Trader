@@ -4,10 +4,10 @@ from dividends import main, position_income, render_dividends, summarize_income
 
 
 def test_paying_position_splits_the_year():
-    income = position_income(186.14, 1.12)
-    assert income["annual"] == 208.48
-    assert income["quarterly"] == 52.12
-    assert income["monthly"] == 17.37
+    income = position_income(10, 1.2)
+    assert income["annual"] == 12
+    assert income["quarterly"] == 3
+    assert income["monthly"] == 1
     assert income["pays"] is True
 
 
@@ -19,12 +19,12 @@ def test_zero_dividend_is_non_paying_even_when_shares_exist():
 
 def test_summary_reaches_the_goal_and_names_both_groups():
     holdings = {
-        "SCHD": {"shares": 100, "buy_price": 20, "annual_div": 1.2},
-        "CIFR": {"shares": 10, "buy_price": 5, "annual_div": 0},
+        "EXAMP": {"shares": 100, "buy_price": 20, "annual_div": 1.2},
+        "DEMO": {"shares": 10, "buy_price": 5, "annual_div": 0},
     }
     report = summarize_income(holdings, monthly_goal=10)
-    assert report["paying"] == ["SCHD"]
-    assert report["non_paying"] == ["CIFR"]
+    assert report["paying"] == ["EXAMP"]
+    assert report["non_paying"] == ["DEMO"]
     assert report["total_annual"] == 120
     assert report["monthly"] == 10
     assert report["goal_met"] is True
@@ -55,6 +55,32 @@ def test_negative_inputs_are_rejected():
 
 
 def test_main_prints_without_network(capsys):
-    holdings = {"VZ": {"shares": 100, "buy_price": 47.13, "annual_div": 2.66}}
+    holdings = {"EXAMP": {"shares": 10, "buy_price": 12.34, "annual_div": 0.5}}
     assert main(holdings) == 0
-    assert "VZ" in capsys.readouterr().out
+    assert "EXAMP" in capsys.readouterr().out
+
+
+def test_null_dividend_is_looked_up_and_labeled(capsys):
+    holdings = {"EXAMP": {"shares": 10, "buy_price": 12.34, "annual_div": None}}
+
+    def fetcher(symbol):
+        return {"annual_div": 0.8, "source": "yfinance dividendRate"}
+
+    assert main(holdings, fetcher=fetcher) == 0
+    output = capsys.readouterr().out
+    assert "yfinance dividendRate" in output
+    assert "$0.8/year" in output
+
+
+def test_failed_dividend_lookup_stays_unknown(capsys):
+    from quotes import QuoteError
+
+    holdings = {"DEMO": {"shares": 2, "buy_price": 20, "annual_div": None}}
+
+    def fetcher(symbol):
+        raise QuoteError("Yahoo returned no dividend for DEMO")
+
+    assert main(holdings, fetcher=fetcher) == 0
+    output = capsys.readouterr().out
+    assert "unknown" in output
+    assert "dividend unknown" in output

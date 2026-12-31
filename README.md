@@ -2,8 +2,9 @@
 
 Personal Python tools for two accounts: a Roth IRA and an individual brokerage.
 The scripts price the current book, estimate covered-call income, track dividends
-against a monthly goal, and keep a trade journal. Holdings and trades live in
-`portfolio.py`. Market prices come from Yahoo Finance through
+against a monthly goal, and keep a trade journal. Real holdings are not stored
+in this public repository. Scripts load a local JSON file at runtime. Market
+prices and missing dividends come from Yahoo Finance through
 [yfinance](https://github.com/ranaroussi/yfinance). No API key is required.
 
 `funding_flow_explainer.md` is a separate educational note. The trading scripts
@@ -13,12 +14,12 @@ do not use it.
 
 | File | What it does |
 |------|----------------|
-| `portfolio.py` | Holdings, trade history, dividend goal ($25/month), and the 100-share covered-call minimum. Running it prints the book. `portfolio` is both accounts combined. |
-| `dashboard.py` | Full report. Opens with value, cost, gain, dividend progress, account mix, and best/worst positions, then one table per account. A failed quote is marked `est.` and valued at its buy price; other symbols still price normally. |
+| `portfolio.py` | Loads the private holdings file, dividend goal ($25/month), and the 100-share covered-call minimum. Running it prints the book. `portfolio` is both accounts combined. Importing it does not read the file. |
+| `dashboard.py` | Full report. Opens with value, cost, gain, dividend progress, account mix, and best/worst positions, then one table per account. The header time is America/New_York with an ET label. A failed quote is marked `est.` and valued at its buy price when cost is known; other symbols still price normally. A completed daily close is labeled as a close, never as live. |
 | `tracker.py` | Live gain and loss for the combined book. Stops if any quote fails, so the total is not a partial sum. |
 | `screener.py` | Covered calls. Defaults: 100 shares, strike 10% above the price, premium estimate 2%. Optional minimum price and dividend. Flags or environment variables change the rules. |
 | `alerts.py` | One alert per symbol. Up 10% or more, or down 5% or more, by default. Smaller moves are shown once and are not copied onto the watch list. |
-| `dividends.py` | Annual, quarterly, and monthly income from the dividends stored on each holding, versus the $25 monthly goal. |
+| `dividends.py` | Annual, quarterly, and monthly income versus the $25 monthly goal. A stored dividend is used as-is. A missing dividend is the sum of Yahoo payments in the trailing 12 months, labeled `yfinance dividends, trailing 12 months`. Info fields are used only when that history cannot be read. If nothing is available, the row says unknown. |
 | `trades.py` | Trade log. Net cash flow is sells plus covered-call premium, minus buys. |
 | `quotes.py` | Shared quote lookup used by the live scripts. `fetch_last_price` is the latest price. `fetch_closing_quote` is the daily close, with its source and time. |
 | `paper.py` | Paper journal only. Marks open paper longs when a closing quote crosses the stop or target, then prints a scorecard. Dry-run unless `--write`. Does not place orders. |
@@ -26,24 +27,41 @@ do not use it.
 
 ## Holdings
 
-These are the current books. Dollar values are computed when you run a script.
+Real positions are private and are not committed. Copy `holdings.example.json`
+to a local file and replace the EXAMPLE rows with your own book. The example
+file uses fake tickers (`EXAMP`, `EXAM2`) and fake values.
 
-Roth IRA:
+Load order:
 
-| Symbol | Shares | Buy price | Annual dividend / share |
-|--------|--------|-----------|-------------------------|
-| SCHD | 186.14 | $27.08 | $1.12 |
-| VZ | 100 | $47.13 | $2.66 |
-| NVDA | 12 | $217.64 | $0.016 |
-| CIFR | 25 | $22.94 | $0.00 |
+1. `--holdings PATH` on scripts that take flags
+2. environment variable `STOCK_TRADER_HOLDINGS`
+3. default `/workspace/markets/holdings/holdings.json` (outside this repo)
 
-Individual brokerage:
+`holdings.local.json` and `holdings.json` in the repo are gitignored. Point
+`--holdings` or `STOCK_TRADER_HOLDINGS` at that file if you keep it here.
 
-| Symbol | Shares | Buy price | Annual dividend / share |
-|--------|--------|-----------|-------------------------|
-| XOM | 28.6 | $123.44 | $3.96 |
-| CBAS | 5 | $241.00 | $0.00 |
-| WDC | 4 | $420.10 | $0.00 |
+Required JSON shape:
+
+```json
+{
+  "accounts": {
+    "Roth IRA": {
+      "SYM": {"shares": 1.0, "buy_price": 1.0, "annual_div": null}
+    },
+    "Individual TOD Brokerage": {}
+  },
+  "cash": {"Roth IRA": 0.0, "Individual TOD Brokerage": 0.0},
+  "trades": [],
+  "as_of": "text",
+  "source": "text"
+}
+```
+
+`buy_price` is the per-share average cost and may be null when cost is unknown.
+Gain is then shown as unknown. `annual_div` may be null or missing; it is never
+invented. `cash` and `trades` are optional. An account may have zero positions.
+If the file is missing, each holdings script prints where it looked and how to
+set the path, and it does not invent holdings.
 
 ## Install
 
@@ -58,14 +76,20 @@ pip install -r requirements.txt
 ## Dashboard
 
 `python dashboard.py` prints the snapshot first, then each account as a table
-with allocation and dividend income. Covered-call premiums are an estimate of
-2% of the share price, not a live option quote. The trade journal, including
-the AAOI note, stays at the bottom.
+with allocation and dividend income. The header shows America/New_York time
+with an `ET` label. Cash is shown per account when the holdings file includes
+it, along with the file's `as_of` and `source` lines. Covered-call premiums
+are an estimate of 2% of the share price, not a live option quote. The trade
+journal from the holdings file stays at the bottom.
 
-If Yahoo Finance does not return a price, that row uses the buy price and is
-labeled `est.` The reason is printed under the header. One failed symbol does
-not drop the rest of the book. A holding or trade row that cannot be read is
-skipped and named in the report.
+If Yahoo Finance has no live last price, the dashboard uses the latest
+completed daily close when history has one, and labels that row as a close
+with its date. A close is never shown as a live price. If Yahoo returns no
+data, that row uses the buy price when cost is known and is labeled `est.`
+The reason is printed under the header, for example that Yahoo returned no
+data or the symbol was not found. One failed symbol does not drop the rest
+of the book. A holding or trade row that cannot be read is skipped and named
+in the report.
 
 ## Run
 
@@ -73,6 +97,7 @@ From the repository root:
 
 ```bash
 python dashboard.py
+python dashboard.py --holdings /workspace/markets/holdings/holdings.json
 python tracker.py
 python screener.py
 python alerts.py
