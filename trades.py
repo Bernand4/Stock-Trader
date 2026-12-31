@@ -6,7 +6,7 @@ includes that net figure: sells plus covered-call premium, minus buys.
 
 from __future__ import annotations
 
-from portfolio import trades
+from portfolio import HoldingsError, load_book, trades
 
 
 def line_total(trade: dict) -> float:
@@ -88,10 +88,24 @@ def render_trades(report: dict) -> str:
     return "\n".join(lines)
 
 
-def main(trade_rows=None) -> int:
-    trade_rows = trades if trade_rows is None else trade_rows
+def _cli_holdings_path(argv):
+    if argv is None:
+        import argparse
+
+        parser = argparse.ArgumentParser(description="Trade history log")
+        parser.add_argument("--holdings", default=None, help="Path to the local holdings JSON file")
+        return parser.parse_args().holdings
+    return None
+
+
+def main(trade_rows=None, argv=()) -> int:
     try:
+        if trade_rows is None:
+            trade_rows = load_book(_cli_holdings_path(argv))["trades"]
         report = summarize_trades(trade_rows)
+    except HoldingsError as exc:
+        print(exc)
+        return 1
     except (KeyError, TypeError, ValueError) as exc:
         print(exc)
         return 1
@@ -100,4 +114,4 @@ def main(trade_rows=None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(argv=None))

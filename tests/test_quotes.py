@@ -3,7 +3,15 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from quotes import CLOSE_SOURCE, QuoteError, fetch_closing_quote, fetch_last_price, normalize_symbol
+from quotes import (
+    CLOSE_SOURCE,
+    QuoteError,
+    fetch_annual_dividend,
+    fetch_closing_quote,
+    fetch_last_price,
+    fetch_marked_quote,
+    normalize_symbol,
+)
 
 ET = ZoneInfo("America/New_York")
 
@@ -47,14 +55,21 @@ def test_fast_info_price_is_rounded():
     assert fetch_last_price("schd", _factory(ticker)) == 10.13
 
 
+def test_subpenny_price_that_rounds_to_zero_is_rejected():
+    ticker = _Ticker(fast={"last_price": 0.0002}, info={})
+    with pytest.raises(QuoteError, match="Yahoo returned"):
+        fetch_last_price("EXAM2", _factory(ticker))
+
+
 def test_info_is_used_when_fast_price_is_missing():
     ticker = _Ticker(fast={}, info={"regularMarketPrice": 8})
     assert fetch_last_price("VZ", _factory(ticker)) == 8.0
 
 
-def test_previous_close_is_the_last_resort():
+def test_previous_close_is_not_treated_as_a_live_price():
     ticker = _Ticker(fast={"last_price": None}, info={"previousClose": 4.2})
-    assert fetch_last_price("XOM", _factory(ticker)) == 4.2
+    with pytest.raises(QuoteError, match="Yahoo returned"):
+        fetch_last_price("XOM", _factory(ticker))
 
 
 def test_nan_fast_price_falls_through():
@@ -64,8 +79,15 @@ def test_nan_fast_price_falls_through():
 
 def test_no_price_raises():
     ticker = _Ticker(fast={"last_price": 0}, info={})
-    with pytest.raises(QuoteError, match="No price"):
+    with pytest.raises(QuoteError, match="Yahoo returned no data for CIFR"):
         fetch_last_price("CIFR", _factory(ticker))
+
+
+def test_missing_symbol_names_yahoo_no_data():
+    ticker = _Ticker(fast={"lastPrice": None}, info={"trailingPegRatio": 1})
+    ticker.history = lambda *args, **kwargs: []
+    with pytest.raises(QuoteError, match="Yahoo returned no data for CBAS: symbol not found"):
+        fetch_last_price("CBAS", _factory(ticker))
 
 
 def test_provider_chatter_stays_off_the_console(capsys):
@@ -228,3 +250,54 @@ def test_closing_factory_failure_raises_quote_error():
 
     with pytest.raises(QuoteError, match="Failed to fetch"):
         fetch_closing_quote("SCHD", broken)
+
+
+class _LiveOrCloseTicker:
+    def __init__(self, last=None, info=None, bars=None):
+        self._fast = {"last_price": last}
+        self._info = info if info is not None else {}
+        self._bars = bars or []
+
+    @property
+    def fast_info(self):
+        return self._fast
+
+    @property
+    def info(self):
+        return self._info
+
+    def history(self, *args, **kwargs):
+        return self._bars
+
+
+def test_marked_quote_falls_back_to_a_labeled_close():
+    ticker = _LiveOrCloseTicker(last=None, info={}, bars=[_bar(2026, 12, 29, price=11.5)])
+    quote = fetch_marked_quote(
+        "ABC",
+        _factory(ticker),
+        now=datetime(2026, 12, 30, 18, 27, tzinfo=ET),
+    )
+    assert quote["kind"] == "close"
+    assert quote["price"] == 11.5
+    assert quote["source"] == CLOSE_SOURCE
+    assert quote["kind"] != "live"
+
+
+def test_marked_quote_keeps_a_live_last_price():
+    ticker = _LiveOrCloseTicker(last=10.126, info={"previousClose": 9})
+    quote = fetch_marked_quote("ABC", _factory(ticker))
+    assert quote["kind"] == "live"
+    assert quote["price"] == 10.13
+
+
+def test_annual_dividend_comes_from_yahoo_and_is_labeled():
+    ticker = _Ticker(fast={}, info={"dividendRate": 1.25})
+    quote = fetch_annual_dividend("EXAMP", _factory(ticker))
+    assert quote["annual_div"] == 1.25
+    assert quote["source"] == "yfinance dividendRate"
+
+
+def test_missing_dividend_is_not_invented():
+    ticker = _Ticker(fast={}, info={"shortName": "Example"})
+    with pytest.raises(QuoteError, match="no dividend"):
+        fetch_annual_dividend("DEMO", _factory(ticker))

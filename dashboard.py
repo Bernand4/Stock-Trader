@@ -9,15 +9,20 @@ price normally. Running this file prints the report. Importing it does not.
 from __future__ import annotations
 
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from portfolio import (
     ACCOUNTS,
+    HoldingsError,
     MIN_SHARES_FOR_CALL,
     MONTHLY_DIVIDEND_GOAL,
+    load_book,
     percent_change,
     trades,
 )
-from quotes import QuoteError, fetch_last_price
+from quotes import QuoteError, fetch_annual_dividend, fetch_marked_quote
+
+EASTERN = ZoneInfo("America/New_York")
 
 UP_THRESHOLD = 10
 DOWN_THRESHOLD = -5
@@ -25,12 +30,22 @@ STRIKE_BUFFER = 1.10
 PREMIUM_RATE = 0.02
 RULE = "=" * 72
 
-JOURNAL_NOTE = [
-    "  📝 JOURNAL NOTE — AAOI May 11 2026",
-    "  Panic sold 8 shares at $163.82 — bought at $166.80",
-    "  Loss: -$23.84 — Stock has since recovered.",
-    "  Lesson: Stick to the plan. No panic selling.",
-]
+
+def format_run_time(moment: datetime | None = None) -> str:
+    """Format a run time in America/New_York with an ET label. DST comes from zoneinfo."""
+    if moment is None:
+        moment = datetime.now(EASTERN)
+    elif moment.tzinfo is None:
+        moment = moment.replace(tzinfo=EASTERN)
+    else:
+        moment = moment.astimezone(EASTERN)
+    return moment.strftime("%A %B %d, %Y - %I:%M %p ET")
+
+
+def _optional_number(value):
+    if value is None or value == "":
+        return None
+    return float(value)
 
 
 def money(amount) -> str:
@@ -40,10 +55,38 @@ def money(amount) -> str:
     return f"${amount:,.2f}"
 
 
+def money_or_unknown(amount) -> str:
+    if amount is None:
+        return "unknown"
+    return money(amount)
+
+
 def gain_phrase(amount, pct=None) -> str:
+    if amount is None:
+        return "unknown"
     mark = "🟢" if float(amount) >= 0 else "🔴"
     percent = "" if pct is None else f" ({float(pct):+.2f}%)"
     return f"{mark} {money(amount)}{percent}"
+
+
+def _quote_parts(raw):
+    """Accept a live float from tests, or a marked quote dict."""
+    if raw is None:
+        return None, True, "live", None
+    if isinstance(raw, dict):
+        price = raw.get("price")
+        kind = raw.get("kind") or "live"
+        note = None
+        if kind == "close":
+            stamp = raw.get("time")
+            date_text = ""
+            if stamp is not None:
+                date_text = getattr(stamp, "date", lambda: stamp)()
+                date_text = str(date_text)
+            source = raw.get("source") or "yfinance history Close"
+            note = f"completed close {date_text} ({source}); not a live price".strip()
+        return price, False, kind, note
+    return raw, False, "live", None
 
 
 def ratio_percent(part, whole) -> float:
@@ -97,29 +140,35 @@ def position_snapshot(
     down_threshold: float = DOWN_THRESHOLD,
 ) -> dict:
     shares = float(data["shares"])
-    buy = float(data["buy_price"])
-    annual_div = float(data["annual_div"])
+    buy = _optional_number(data.get("buy_price"))
+    annual_div = _optional_number(data.get("annual_div"))
     if shares < 0:
         raise ValueError(f"{symbol} shares must be non-negative")
-    if annual_div < 0:
+    if annual_div is not None and annual_div < 0:
         raise ValueError(f"{symbol} annual_div must be non-negative")
-    price = round(float(current_price), 2)
-    if price <= 0:
+    price = None if current_price is None else round(float(current_price), 2)
+    if price is not None and price <= 0:
         raise ValueError(f"{symbol} price must be positive")
 
-    value = round(shares * price, 2)
-    gain = round((price - buy) * shares, 2)
-    pct = percent_change(price, buy)
-    annual_income = round(annual_div * shares, 2)
+    value = None if price is None else round(shares * price, 2)
+    if buy is None or price is None:
+        gain = None
+        pct = None
+    else:
+        gain = round((price - buy) * shares, 2)
+        pct = percent_change(price, buy)
+    annual_income = None if annual_div is None else round(annual_div * shares, 2)
     call = None
-    if shares >= min_shares:
+    if price is not None and shares >= min_shares:
         contracts = int(shares // 100)
         call = {
             "contracts": contracts,
             "suggested_strike": round(price * strike_buffer, 2),
             "est_premium": round(price * premium_rate * 100 * contracts, 2),
         }
-    if pct >= up_threshold:
+    if pct is None:
+        band = "unknown"
+    elif pct >= up_threshold:
         band = "gainer"
     elif pct <= down_threshold:
         band = "watch"
@@ -128,20 +177,34 @@ def position_snapshot(
     return {
         "symbol": symbol,
         "shares": data["shares"],
-        "buy_price": data["buy_price"],
+        "buy_price": buy,
         "current_price": price,
         "estimated": estimated,
         "position_value": value,
-        "cost_basis": round(shares * buy, 2),
+        "cost_basis": None if buy is None else round(shares * buy, 2),
         "gain_loss": gain,
         "percent_change": pct,
         "annual_income": annual_income,
+        "annual_div": annual_div,
         "call": call,
         "band": band,
     }
 
 
-def build_account(name: str, holdings: dict, prices: dict, failures: dict | None = None) -> dict:
+def _sum_known(rows, field):
+    values = [row[field] for row in rows]
+    if any(value is None for value in values):
+        return None
+    return round(sum(values), 2)
+
+
+def build_account(
+    name: str,
+    holdings: dict,
+    prices: dict,
+    failures: dict | None = None,
+    cash_amount=None,
+) -> dict:
     failures = failures or {}
     positions = []
     errors = []
@@ -150,27 +213,45 @@ def build_account(name: str, holdings: dict, prices: dict, failures: dict | None
             if not isinstance(data, dict):
                 raise TypeError("holding must be a dict")
             raw = prices.get(symbol) if isinstance(prices, dict) else None
-            estimated = raw is None
-            price = data["buy_price"] if estimated else raw
-            snapshot = position_snapshot(symbol, data, price, estimated=estimated)
+            price, estimated, kind, close_note = _quote_parts(raw)
             if estimated:
-                snapshot["quote_note"] = failures.get(symbol) or "quote unavailable; valued at buy price"
+                price = data.get("buy_price")
+            snapshot = position_snapshot(symbol, data, price, estimated=estimated)
+            snapshot["quote_kind"] = "est." if estimated else kind
+            if estimated:
+                reason = failures.get(symbol) or "quote unavailable"
+                if data.get("buy_price") is None:
+                    snapshot["quote_note"] = f"{reason}; cost unknown, value not invented"
+                else:
+                    snapshot["quote_note"] = f"{reason}; valued at buy price"
+            elif close_note:
+                snapshot["quote_note"] = close_note
             positions.append(snapshot)
         except (KeyError, TypeError, ValueError) as exc:
             errors.append({"symbol": symbol, "error": str(exc)})
-    total_value = round(sum(row["position_value"] for row in positions), 2)
-    total_gain = round(sum(row["gain_loss"] for row in positions), 2)
-    total_divs = round(sum(row["annual_income"] for row in positions), 2)
-    total_cost = round(sum(row["cost_basis"] for row in positions), 2)
+    securities_value = _sum_known(positions, "position_value")
+    total_gain = _sum_known(positions, "gain_loss")
+    total_divs = _sum_known(positions, "annual_income")
+    total_cost = _sum_known(positions, "cost_basis")
+    cash_value = None if cash_amount is None else round(float(cash_amount), 2)
+    if securities_value is None:
+        total_value = None
+    elif cash_value is None:
+        total_value = securities_value
+    else:
+        total_value = round(securities_value + cash_value, 2)
+    monthly = None if total_divs is None else round(total_divs / 12, 2)
     return {
         "name": name,
         "positions": positions,
         "errors": errors,
+        "cash": cash_value,
+        "securities_value": securities_value,
         "total_value": total_value,
         "total_cost": total_cost,
         "total_gain": total_gain,
         "total_divs": total_divs,
-        "monthly_divs": round(total_divs / 12, 2),
+        "monthly_divs": monthly,
     }
 
 
@@ -247,46 +328,60 @@ def portfolio_insights(report: dict) -> dict:
             positions.append(position)
 
     total_value = report["grand"]["total_value"]
-    total_cost = round(sum(account["total_cost"] for account in report["accounts"]), 2)
-    annual = round(sum(account["total_divs"] for account in report["accounts"]), 2)
-    position_weights = display_weights([row["position_value"] for row in positions], total_value)
+    cost_values = [account["total_cost"] for account in report["accounts"]]
+    div_values = [account["total_divs"] for account in report["accounts"]]
+    total_cost = None if any(value is None for value in cost_values) else round(sum(cost_values), 2)
+    annual = None if any(value is None for value in div_values) else round(sum(div_values), 2)
+    known_values = [row["position_value"] if row["position_value"] is not None else 0 for row in positions]
+    securities_total = sum(known_values)
+    position_weights = display_weights(known_values, securities_total)
     for position, weight in zip(positions, position_weights):
         position["weight"] = weight
-    account_weights = display_weights([account["total_value"] for account in report["accounts"]], total_value)
+    account_totals = [account["total_value"] for account in report["accounts"]]
+    if any(value is None for value in account_totals) or not total_value:
+        account_weights = [None] * len(report["accounts"])
+    else:
+        account_weights = display_weights(account_totals, total_value)
     accounts = [
         {
             "name": account["name"],
             "value": account["total_value"],
             "weight": weight,
             "monthly": account["monthly_divs"],
+            "cash": account.get("cash"),
         }
         for account, weight in zip(report["accounts"], account_weights)
     ]
-    best = max(positions, key=lambda row: row["percent_change"]) if positions else None
-    worst = min(positions, key=lambda row: row["percent_change"]) if positions else None
-    largest = max(positions, key=lambda row: row["position_value"]) if positions else None
+    ranked = [row for row in positions if row["percent_change"] is not None]
+    valued = [row for row in positions if row["position_value"] is not None]
+    best = max(ranked, key=lambda row: row["percent_change"]) if ranked else None
+    worst = min(ranked, key=lambda row: row["percent_change"]) if ranked else None
+    largest = max(valued, key=lambda row: row["position_value"]) if valued else None
     estimated = [row for row in positions if row["estimated"]]
+    closes = [row for row in positions if row.get("quote_kind") == "close"]
     calls = [row for row in positions if row["call"]]
     monthly = report["grand"]["monthly"]
     goal = report["grand"]["goal"]
+    gain_pct = None if report["grand"]["total_gain"] is None or not total_cost else ratio_percent(report["grand"]["total_gain"], total_cost)
     return {
         "positions": positions,
         "errors": errors,
         "total_cost": total_cost,
         "annual_income": annual,
-        "gain_pct": ratio_percent(report["grand"]["total_gain"], total_cost),
-        "yield_on_cost": ratio_percent(annual, total_cost),
-        "yield_on_value": ratio_percent(annual, total_value),
+        "gain_pct": gain_pct,
+        "yield_on_cost": None if annual is None or not total_cost else ratio_percent(annual, total_cost),
+        "yield_on_value": None if annual is None or not total_value else ratio_percent(annual, total_value),
         "best": best,
         "worst": worst,
         "largest": largest,
         "accounts": accounts,
         "estimated": estimated,
-        "live_count": len(positions) - len(estimated),
+        "closes": closes,
+        "live_count": len(positions) - len(estimated) - len(closes),
         "call_contracts": sum(row["call"]["contracts"] for row in calls),
         "call_income": round(sum(row["call"]["est_premium"] for row in calls), 2),
-        "goal_percent": goal_percent(monthly, goal),
-        "bar": progress_bar(monthly, goal),
+        "goal_percent": None if monthly is None else goal_percent(monthly, goal),
+        "bar": progress_bar(0 if monthly is None else monthly, goal),
     }
 
 
@@ -298,22 +393,34 @@ def build_report(
     now: str,
     monthly_goal: float = MONTHLY_DIVIDEND_GOAL,
     failures: dict | None = None,
+    cash: dict | None = None,
+    as_of: str | None = None,
+    source: str | None = None,
 ) -> dict:
-    built = [build_account(name, holdings, prices, failures) for name, holdings in accounts.items()]
-    annual = sum(account["total_divs"] for account in built)
-    monthly = round(annual / 12, 2)
+    cash = cash or {}
+    built = [
+        build_account(name, holdings, prices, failures, cash.get(name) if name in cash else None)
+        for name, holdings in accounts.items()
+    ]
+    div_values = [account["total_divs"] for account in built]
+    annual = None if any(value is None for value in div_values) else sum(div_values)
+    monthly = None if annual is None else round(annual / 12, 2)
+    value_parts = [account["total_value"] for account in built]
+    gain_parts = [account["total_gain"] for account in built]
     goal = float(monthly_goal)
     report = {
         "now": now,
+        "as_of": as_of,
+        "source": source,
         "accounts": built,
-        "journal": journal_cash_flow(trade_rows),
+        "journal": journal_cash_flow(trade_rows or []),
         "grand": {
-            "total_value": round(sum(account["total_value"] for account in built), 2),
-            "total_gain": round(sum(account["total_gain"] for account in built), 2),
+            "total_value": None if any(value is None for value in value_parts) else round(sum(value_parts), 2),
+            "total_gain": None if any(value is None for value in gain_parts) else round(sum(gain_parts), 2),
             "monthly": monthly,
             "goal": goal,
-            "goal_met": monthly >= goal,
-            "goal_gap": round(goal - monthly, 2),
+            "goal_met": False if monthly is None else monthly >= goal,
+            "goal_gap": None if monthly is None else round(goal - monthly, 2),
         },
     }
     report["insights"] = portfolio_insights(report)
@@ -335,20 +442,26 @@ def render_positions_table(positions: list) -> list[str]:
     )
     lines = [header, "  " + "-" * (len(header) - 2)]
     for position in positions:
-        quote = "est." if position["estimated"] else "live"
+        quote = position.get("quote_kind") or ("est." if position["estimated"] else "live")
+        buy = "unknown" if position["buy_price"] is None else f"{float(position['buy_price']):.2f}"
+        last = "unknown" if position["current_price"] is None else f"{float(position['current_price']):.2f}"
+        gain = "unknown" if position["gain_loss"] is None else f"{float(position['gain_loss']):>+12,.2f}"
+        pct = "unknown" if position["percent_change"] is None else f"{float(position['percent_change']):>+7.2f}%"
         lines.append(
             "  "
             f"{position['symbol']:<6} "
             f"{shares_text(position['shares']):>8} "
-            f"{float(position['buy_price']):>8.2f} "
-            f"{float(position['current_price']):>8.2f} "
-            f"{money(position['position_value']):>12} "
-            f"{float(position['gain_loss']):>+12,.2f} "
-            f"{float(position['percent_change']):>+7.2f}% "
+            f"{buy:>8} "
+            f"{last:>8} "
+            f"{money_or_unknown(position['position_value']):>12} "
+            f"{gain:>12} "
+            f"{pct:>8} "
             f"{float(position.get('weight', 0)):>6.1f}% "
-            f"{money(position['annual_income']):>10}  "
+            f"{money_or_unknown(position['annual_income']):>10}  "
             f"{quote}"
         )
+        if position.get("quote_note") and position.get("quote_kind") == "close":
+            lines.append(f"         {position['quote_note']}")
     return lines
 
 
@@ -356,8 +469,15 @@ def render_status(insights: dict) -> str:
     lines = []
     if insights["estimated"]:
         names = ", ".join(row["symbol"] for row in insights["estimated"])
-        lines.append(f"  Quotes failed for {names}. Those rows use the buy price and are marked est.")
+        lines.append(f"  Quotes failed for {names}. Those rows use the buy price when cost is known and are marked est.")
         for row in insights["estimated"]:
+            note = row.get("quote_note")
+            if note:
+                lines.append(f"    {row['symbol']}: {note}")
+    if insights.get("closes"):
+        names = ", ".join(row["symbol"] for row in insights["closes"])
+        lines.append(f"  {names} used a completed daily close, not a live price.")
+        for row in insights["closes"]:
             note = row.get("quote_note")
             if note:
                 lines.append(f"    {row['symbol']}: {note}")
@@ -368,11 +488,16 @@ def render_status(insights: dict) -> str:
 
 def render_snapshot(report: dict, insights: dict) -> str:
     grand = report["grand"]
-    if grand["goal_met"]:
+    if grand["monthly"] is None:
+        goal = f"unknown of {money(grand['goal'])}  dividend unknown"
+    elif grand["goal_met"]:
         goal = f"{money(grand['monthly'])} of {money(grand['goal'])}  ✅ ACHIEVED"
     else:
         goal = f"{money(grand['monthly'])} of {money(grand['goal'])}  ❌ Need {money(grand['goal_gap'])} more"
-    mix = "  |  ".join(f"{row['name']} {row['weight']:.1f}%" for row in insights["accounts"]) or "no accounts"
+    if any(row.get("weight") is None for row in insights["accounts"]):
+        mix = "unknown"
+    else:
+        mix = "  |  ".join(f"{row['name']} {row['weight']:.1f}%" for row in insights["accounts"]) or "no accounts"
     if insights["best"] is None:
         movers = "n/a"
         largest = "n/a"
@@ -389,21 +514,36 @@ def render_snapshot(report: dict, insights: dict) -> str:
                 f"{worst['symbol']} {worst['percent_change']:+.2f}%"
             )
         largest_pos = insights["largest"]
-        largest = f"{largest_pos['symbol']} {largest_pos['weight']:.1f}% of the portfolio"
+        largest = (
+            "n/a"
+            if largest_pos is None
+            else f"{largest_pos['symbol']} {largest_pos['weight']:.1f}% of priced positions"
+        )
     estimated = len(insights["estimated"])
-    quotes = f"{insights['live_count']} live" if not estimated else f"{insights['live_count']} live, {estimated} estimated"
+    closes = len(insights.get("closes") or [])
+    quote_bits = [f"{insights['live_count']} live"]
+    if closes:
+        quote_bits.append(f"{closes} close")
+    if estimated:
+        quote_bits.append(f"{estimated} estimated")
+    quotes = ", ".join(quote_bits)
+    progress = "unknown" if insights["goal_percent"] is None else f"{insights['goal_percent']:.1f}%"
     lines = [
         "  SNAPSHOT",
-        f"  Market value     {money(grand['total_value'])}",
-        f"  Cost basis       {money(insights['total_cost'])}",
+        f"  Market value     {money_or_unknown(grand['total_value'])}",
+        f"  Cost basis       {money_or_unknown(insights['total_cost'])}",
         f"  Unrealized       {gain_phrase(grand['total_gain'], insights['gain_pct'])}",
         f"  Monthly divs     {goal}",
-        f"  Progress         {insights['bar']}  {insights['goal_percent']:.1f}%",
+        f"  Progress         {insights['bar']}  {progress}",
         f"  Mix              {mix}",
         f"  Largest          {largest}",
         f"  Best / worst     {movers}",
         f"  Quotes           {quotes}",
     ]
+    cash_rows = [row for row in insights["accounts"] if row.get("cash") is not None]
+    if cash_rows:
+        cash_text = "  |  ".join(f"{row['name']} {money(row['cash'])}" for row in cash_rows)
+        lines.append(f"  Cash             {cash_text}")
     if insights["call_contracts"]:
         lines.append(
             f"  Covered calls    {insights['call_contracts']} contract(s), "
@@ -422,22 +562,30 @@ def render_account(account: dict) -> str:
     for error in account["errors"]:
         lines.append(f"  Skipped {error['symbol']}: {error['error']}")
 
-    gain_pct = ratio_percent(account["total_gain"], account["total_cost"])
+    gain_pct = (
+        None
+        if account["total_gain"] is None or not account["total_cost"]
+        else ratio_percent(account["total_gain"], account["total_cost"])
+    )
     lines.extend(
         [
             "",
             "  ACCOUNT SUMMARY",
-            f"  Total Value:      {money(account['total_value'])}",
-            f"  Total Cost:       {money(account['total_cost'])}",
+            f"  Total Value:      {money_or_unknown(account['total_value'])}",
+            f"  Total Cost:       {money_or_unknown(account['total_cost'])}",
             f"  Total Gain/Loss:  {gain_phrase(account['total_gain'], gain_pct)}",
-            f"  Monthly Divs:     {money(account['monthly_divs'])}",
-            f"  Annual Divs:      {money(account['total_divs'])}",
+            f"  Monthly Divs:     {money_or_unknown(account['monthly_divs'])}",
+            f"  Annual Divs:      {money_or_unknown(account['total_divs'])}",
         ]
     )
+    if account.get("cash") is not None:
+        lines.append(f"  Cash:             {money(account['cash'])}")
     calls = [_call_text(position) for position in account["positions"] if position["call"]]
     gainers = []
     watching = []
     for position in account["positions"]:
+        if position["percent_change"] is None:
+            continue
         label = f"{position['symbol']} {position['percent_change']:+.2f}%"
         if position["band"] == "gainer":
             gainers.append(label)
@@ -455,24 +603,31 @@ def render_account(account: dict) -> str:
 
 def render_grand(report: dict, insights: dict) -> str:
     grand = report["grand"]
-    if grand["goal_met"]:
+    if grand["monthly"] is None:
+        goal_text = "dividend unknown"
+    elif grand["goal_met"]:
         goal_text = "✅ ACHIEVED"
     else:
         goal_text = f"❌ Need {money(grand['goal_gap'])} more"
+    yield_cost = "unknown" if insights["yield_on_cost"] is None else f"{insights['yield_on_cost']:.2f}%"
+    yield_value = "unknown" if insights["yield_on_value"] is None else f"{insights['yield_on_value']:.2f}%"
     lines = [
         RULE,
         "   GRAND TOTAL — ALL ACCOUNTS",
         RULE,
-        f"  Total Portfolio Value: {money(grand['total_value'])}",
-        f"  Total Cost Basis:      {money(insights['total_cost'])}",
+        f"  Total Portfolio Value: {money_or_unknown(grand['total_value'])}",
+        f"  Total Cost Basis:      {money_or_unknown(insights['total_cost'])}",
         f"  Total Gain/Loss:       {gain_phrase(grand['total_gain'], insights['gain_pct'])}",
-        f"  Monthly Dividends:     {money(grand['monthly'])} {goal_text}",
-        f"  Annual Dividends:      {money(insights['annual_income'])}",
-        f"  Yield on cost:         {insights['yield_on_cost']:.2f}%",
-        f"  Yield on value:        {insights['yield_on_value']:.2f}%",
+        f"  Monthly Dividends:     {money_or_unknown(grand['monthly'])} {goal_text}",
+        f"  Annual Dividends:      {money_or_unknown(insights['annual_income'])}",
+        f"  Yield on cost:         {yield_cost}",
+        f"  Yield on value:        {yield_value}",
     ]
     if insights["accounts"]:
-        mix = "  |  ".join(f"{row['name']} {row['weight']:.1f}%" for row in insights["accounts"])
+        if any(row.get("weight") is None for row in insights["accounts"]):
+            mix = "unknown"
+        else:
+            mix = "  |  ".join(f"{row['name']} {row['weight']:.1f}%" for row in insights["accounts"])
         lines.append(f"  Account mix:           {mix}")
     return "\n".join(lines)
 
@@ -509,20 +664,21 @@ def render_journal(journal: dict) -> str:
         lines.append("  By account:       " + "  |  ".join(bits))
     if counts["OTHER"]:
         lines.append(f"  Unrecognized:     {counts['OTHER']} (not included in the net)")
-    lines.extend(["", *JOURNAL_NOTE])
     return "\n".join(lines)
 
 
 def render_dashboard(report: dict) -> str:
     insights = report.get("insights") or portfolio_insights(report)
-    header = "\n".join(
-        [
-            RULE,
-            "      BERNIE'S TRADING DASHBOARD",
-            "      " + report["now"],
-            RULE,
-        ]
-    )
+    header_lines = [
+        RULE,
+        "      BERNIE'S TRADING DASHBOARD",
+        "      " + report["now"],
+    ]
+    if report.get("as_of") or report.get("source"):
+        header_lines.append(f"      As of: {report.get('as_of') or 'unknown'}")
+        header_lines.append(f"      Source: {report.get('source') or 'unknown'}")
+    header_lines.append(RULE)
+    header = "\n".join(header_lines)
     chunks = [header]
     status = render_status(insights)
     if status:
@@ -535,7 +691,7 @@ def render_dashboard(report: dict) -> str:
     return "\n\n".join(chunks)
 
 
-def collect_prices(symbols, fetcher=fetch_last_price):
+def collect_prices(symbols, fetcher=fetch_marked_quote):
     prices = {}
     failures = {}
     for symbol in symbols:
@@ -554,24 +710,88 @@ def _symbols(accounts: dict):
     return symbols
 
 
+def fill_missing_dividends(accounts: dict, fetcher=fetch_annual_dividend) -> dict:
+    """Look up a missing annual dividend from Yahoo. Leave it unknown on failure."""
+    filled = {}
+    for name, holdings in accounts.items():
+        filled[name] = {}
+        for symbol, data in holdings.items():
+            row = dict(data)
+            if row.get("annual_div") is None:
+                try:
+                    quote = fetcher(symbol)
+                    row["annual_div"] = quote["annual_div"]
+                    row["dividend_source"] = quote["source"]
+                except (QuoteError, KeyError, TypeError, ValueError):
+                    row["annual_div"] = None
+                    row["dividend_source"] = "unknown"
+            filled[name][symbol] = row
+    return filled
+
+
+def _cli_holdings_path(argv):
+    if argv is None:
+        import argparse
+
+        parser = argparse.ArgumentParser(description="Trading dashboard")
+        parser.add_argument("--holdings", default=None, help="Path to the local holdings JSON file")
+        return parser.parse_args().holdings
+    if argv and "--holdings" in argv:
+        index = list(argv).index("--holdings")
+        if index + 1 < len(argv):
+            return argv[index + 1]
+    return None
+
+
 def main(
     accounts: dict | None = None,
     trade_rows=None,
     prices: dict | None = None,
-    fetcher=fetch_last_price,
+    fetcher=fetch_marked_quote,
     now: str | None = None,
     failures: dict | None = None,
+    cash: dict | None = None,
+    as_of: str | None = None,
+    source: str | None = None,
+    argv=(),
+    clock=None,
+    dividend_fetcher=fetch_annual_dividend,
 ) -> int:
-    accounts = ACCOUNTS if accounts is None else accounts
-    trade_rows = trades if trade_rows is None else trade_rows
-    if now is None:
-        now = datetime.now().strftime("%A %B %d, %Y - %I:%M %p")
     try:
+        loaded_from_file = accounts is None
+        if accounts is None:
+            book = load_book(_cli_holdings_path(argv))
+            accounts = book["accounts"]
+            trade_rows = book["trades"] if trade_rows is None else trade_rows
+            cash = book["cash"] if cash is None else cash
+            as_of = book["as_of"] if as_of is None else as_of
+            source = book["source"] if source is None else source
+        else:
+            trade_rows = [] if trade_rows is None else trade_rows
+        if loaded_from_file or any(
+            data.get("annual_div") is None for holdings in accounts.values() for data in holdings.values()
+        ):
+            accounts = fill_missing_dividends(accounts, dividend_fetcher)
+        if now is None:
+            moment = clock() if clock is not None else None
+            now = format_run_time(moment)
         if prices is None:
             prices, fetched_failures = collect_prices(_symbols(accounts), fetcher)
             if failures is None:
                 failures = fetched_failures
-        report = build_report(accounts, trade_rows, prices, now=now, failures=failures)
+        report = build_report(
+            accounts,
+            trade_rows,
+            prices,
+            now=now,
+            failures=failures,
+            cash=cash,
+            as_of=as_of,
+            source=source,
+        )
+    except HoldingsError as exc:
+        print(exc)
+        return 1
     except (QuoteError, KeyError, TypeError, ValueError) as exc:
         print(exc)
         return 1
@@ -580,4 +800,4 @@ def main(
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(argv=None))

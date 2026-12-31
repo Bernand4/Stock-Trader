@@ -19,8 +19,8 @@ def test_premium_is_rounded_per_share_before_the_contract_multiply():
 
 
 def test_two_contracts_and_a_shortfall():
-    rich = covered_call_for("SCHD", 250, 30)
-    short = covered_call_for("WDC", 4, 400)
+    rich = covered_call_for("EXAMP", 250, 30)
+    short = covered_call_for("DEMO", 4, 400)
     assert rich["contracts"] == 2
     assert rich["est_income"] == 120.0
     assert short["eligible"] is False
@@ -30,18 +30,18 @@ def test_two_contracts_and_a_shortfall():
 
 def test_screen_splits_errors_from_ineligible_names():
     holdings = {
-        "VZ": {"shares": 100},
-        "WDC": {"shares": 4},
-        "CBAS": {"shares": 5},
+        "EXAMP": {"shares": 100},
+        "DEMO": {"shares": 4},
+        "MISS": {"shares": 5},
     }
-    result = screen_holdings(holdings, {"VZ": 40, "WDC": 10, "CBAS": None})
-    assert [row["symbol"] for row in result["eligible"]] == ["VZ"]
-    assert [row["symbol"] for row in result["ineligible"]] == ["WDC"]
-    assert result["errors"] == [{"symbol": "CBAS", "error": "no price"}]
+    result = screen_holdings(holdings, {"EXAMP": 40, "DEMO": 10, "MISS": None})
+    assert [row["symbol"] for row in result["eligible"]] == ["EXAMP"]
+    assert [row["symbol"] for row in result["ineligible"]] == ["DEMO"]
+    assert result["errors"] == [{"symbol": "MISS", "error": "no price"}]
     text = render_screener(result)
     assert "need 96 more shares" in text
-    assert "Eligible: VZ" in text
-    assert "Errors: CBAS" in text
+    assert "Eligible: EXAMP" in text
+    assert "Errors: MISS" in text
 
 
 def test_overrides_and_environment_change_who_passes():

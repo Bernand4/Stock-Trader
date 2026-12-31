@@ -39,37 +39,100 @@ def _as_price(value, symbol: str):
         return None
     if not math.isfinite(price) or price <= 0:
         return None
-    return round(price, 2)
+    rounded = round(price, 2)
+    # A sub-penny print that rounds to $0.00 is not a usable dashboard price.
+    if rounded <= 0:
+        return None
+    return rounded
 
 
 def _fast_price(ticker):
     fast = getattr(ticker, "fast_info", None)
     if fast is None:
         return None
-    try:
-        return fast["last_price"]
-    except Exception:
-        return getattr(fast, "last_price", None)
+    for key in ("last_price", "lastPrice"):
+        try:
+            value = fast[key]
+        except Exception:
+            value = getattr(fast, key, None)
+        if value is not None:
+            return value
+    return getattr(fast, "last_price", None) or getattr(fast, "lastPrice", None)
 
 
-def _info_price(ticker):
+def _ticker_info(ticker):
     try:
         info = ticker.info or {}
     except Exception:
         return None
     if not isinstance(info, dict):
         return None
-    for key in ("currentPrice", "regularMarketPrice", "previousClose"):
+    return info
+
+
+def _info_price(ticker):
+    info = _ticker_info(ticker)
+    if not info:
+        return None
+    # previousClose is a close, not a live last price.
+    for key in ("currentPrice", "regularMarketPrice"):
         if info.get(key):
             return info.get(key)
     return None
 
 
+def _history_is_empty(ticker) -> bool | None:
+    history = getattr(ticker, "history", None)
+    if not callable(history):
+        return None
+    try:
+        try:
+            frame = history(period="1mo", interval="1d", auto_adjust=False, actions=False)
+        except TypeError:
+            frame = history()
+    except Exception:
+        return None
+    if frame is None:
+        return True
+    empty = getattr(frame, "empty", None)
+    if empty is True:
+        return True
+    if isinstance(frame, (list, tuple)):
+        return len(frame) == 0
+    try:
+        return len(frame) == 0
+    except Exception:
+        return None
+
+
+def no_price_reason(symbol: str, ticker=None) -> str:
+    """Explain a missing Yahoo price without inventing a quote."""
+    info = _ticker_info(ticker) if ticker is not None else None
+    history_empty = _history_is_empty(ticker) if ticker is not None else None
+    quote_fields = ()
+    if isinstance(info, dict):
+        quote_fields = (
+            info.get("regularMarketPrice"),
+            info.get("currentPrice"),
+            info.get("previousClose"),
+            info.get("shortName"),
+            info.get("longName"),
+            info.get("quoteType"),
+        )
+    named = any(quote_fields)
+    if info is not None and not named and history_empty is not False:
+        return f"Yahoo returned no data for {symbol}: symbol not found"
+    if history_empty:
+        return f"Yahoo returned no data for {symbol}: no last price and no daily history"
+    return f"Yahoo returned no price for {symbol}"
+
+
 def fetch_last_price(symbol: str, ticker_factory=None) -> float:
-    """Return the latest price for ``symbol``.
+    """Return the latest live price for ``symbol``.
 
     ``ticker_factory`` defaults to ``yfinance.Ticker`` and exists so tests can
-    supply a fake without touching the network.
+    supply a fake without touching the network. A previous close is not
+    returned here, because a close is not a live price.
     """
     cleaned = normalize_symbol(symbol)
     factory = yf.Ticker if ticker_factory is None else ticker_factory
@@ -91,7 +154,78 @@ def fetch_last_price(symbol: str, ticker_factory=None) -> float:
             price = _as_price(raw, cleaned)
             if price is not None:
                 return price
-    raise QuoteError(f"No price returned for {cleaned}")
+        reason = no_price_reason(cleaned, ticker)
+    raise QuoteError(reason)
+
+
+DIVIDEND_KEYS = ("dividendRate", "trailingAnnualDividendRate")
+
+
+def fetch_annual_dividend(symbol: str, ticker_factory=None) -> dict:
+    """Return Yahoo's annual dividend per share, with the field it came from.
+
+    A missing dividend is a ``QuoteError``. Zero is a real Yahoo value and is
+    kept. Nothing is invented.
+    """
+    cleaned = normalize_symbol(symbol)
+    factory = yf.Ticker if ticker_factory is None else ticker_factory
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            ticker = factory(cleaned)
+        except QuoteError:
+            raise
+        except Exception as exc:
+            raise QuoteError(f"Failed to fetch {cleaned}: {exc}") from exc
+        info = _ticker_info(ticker)
+    if not info:
+        raise QuoteError(f"Yahoo returned no dividend for {cleaned}: symbol not found")
+    for key in DIVIDEND_KEYS:
+        if key not in info or info.get(key) is None or info.get(key) == "":
+            continue
+        try:
+            amount = float(info.get(key))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(amount) or amount < 0:
+            continue
+        return {
+            "symbol": cleaned,
+            "annual_div": round(amount, 4),
+            "source": f"yfinance {key}",
+        }
+    raise QuoteError(f"Yahoo returned no dividend for {cleaned}")
+
+
+LAST_SOURCE = "yfinance last price"
+
+
+def fetch_marked_quote(symbol: str, ticker_factory=None, now=None) -> dict:
+    """Return a live last price, or a labeled completed close if live fields are empty.
+
+    A close is never labeled live. If Yahoo has neither, the live-price error
+    is raised so the caller can show why the symbol could not be priced.
+    """
+    try:
+        price = fetch_last_price(symbol, ticker_factory)
+        return {
+            "symbol": normalize_symbol(symbol),
+            "price": price,
+            "kind": "live",
+            "source": LAST_SOURCE,
+            "time": None,
+        }
+    except QuoteError as live_error:
+        try:
+            close = fetch_closing_quote(symbol, ticker_factory, now=now)
+        except QuoteError:
+            raise live_error
+        return {
+            "symbol": close["symbol"],
+            "price": close["close"],
+            "kind": "close",
+            "source": close["source"],
+            "time": close["time"],
+        }
 
 
 # A same-day daily bar is an official close only at or after the US cash close.
@@ -260,3 +394,5 @@ def fetch_closing_quote(symbol: str, ticker_factory=None, now=None) -> dict:
         "source": CLOSE_SOURCE,
         "time": bar_time,
     }
+
+

@@ -1,0 +1,34 @@
+{
+  "accounts": {
+    "Roth IRA": {
+      "EXAMP": {
+        "shares": 10.0,
+        "buy_price": 12.34,
+        "annual_div": 0.5
+      }
+    },
+    "Individual TOD Brokerage": {
+      "EXAM2": {
+        "shares": 2.0,
+        "buy_price": null,
+        "annual_div": null
+      }
+    }
+  },
+  "cash": {
+    "Roth IRA": 100.0,
+    "Individual TOD Brokerage": 50.0
+  },
+  "trades": [
+    {
+      "date": "2026-01-15",
+      "type": "BUY",
+      "stock": "EXAMP",
+      "shares": 10,
+      "price": 12.34,
+      "account": "Roth IRA"
+    }
+  ],
+  "as_of": "EXAMPLE as-of stamp, not a real book",
+  "source": "EXAMPLE holdings.example.json — fake tickers and values only"
+}

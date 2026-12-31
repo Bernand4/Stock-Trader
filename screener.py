@@ -14,7 +14,7 @@ import argparse
 import os
 import sys
 
-from portfolio import MIN_SHARES_FOR_CALL, portfolio
+from portfolio import HoldingsError, MIN_SHARES_FOR_CALL, load_book, portfolio
 from quotes import QuoteError, fetch_last_price, normalize_symbol
 
 STRIKE_BUFFER = 1.10
@@ -301,6 +301,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--premium-rate", type=float, default=None)
     parser.add_argument("--min-price", type=float, default=None)
     parser.add_argument("--min-annual-dividend", type=float, default=None)
+    parser.add_argument("--holdings", default=None, help="Path to the local holdings JSON file")
     return parser
 
 
@@ -322,7 +323,6 @@ def main(
     environ: dict | None = None,
     **criteria,
 ) -> int:
-    holdings = portfolio if holdings is None else holdings
     use_env = environ if environ is not None else (os.environ if argv is None else None)
     try:
         args = _parser().parse_args(None if argv is None else list(argv))
@@ -332,9 +332,14 @@ def main(
     chosen = _cli_overrides(args)
     chosen.update(criteria)
     try:
+        if holdings is None:
+            holdings = load_book(args.holdings, use_env)["portfolio"]
         if prices is None:
             prices = collect_prices(holdings, fetcher)
         result = screen_holdings(holdings, prices, environ=use_env, **chosen)
+    except HoldingsError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     except CriteriaError as exc:
         print(exc, file=sys.stderr)
         return 2

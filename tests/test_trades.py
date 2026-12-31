@@ -4,8 +4,8 @@ from trades import line_total, main, render_trades, summarize_trades
 
 
 def test_line_total_rounds_to_cents():
-    assert line_total({"shares": 0.003, "price": 28.24}) == 0.08
-    assert line_total({"shares": 73.73, "price": 57.02}) == 4204.08
+    assert line_total({"shares": 0.003, "price": 10}) == 0.03
+    assert line_total({"shares": 2.5, "price": 4}) == 10
 
 
 def test_summary_adds_premium_into_net_cash_flow():
@@ -38,7 +38,8 @@ def test_negative_and_incomplete_trades_are_rejected():
 
 
 def test_main_prints_the_stored_journal(capsys):
-    assert main() == 0
+    rows = [{"date": "2026-01-15", "type": "BUY", "stock": "EXAMP", "shares": 10, "price": 12.34, "account": "Roth IRA"}]
+    assert main(rows) == 0
     output = capsys.readouterr().out
-    assert "DHT" in output
+    assert "EXAMP" in output
     assert "NET CASH FLOW:" in output
