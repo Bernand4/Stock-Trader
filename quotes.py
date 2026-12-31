@@ -159,16 +159,113 @@ def fetch_last_price(symbol: str, ticker_factory=None) -> float:
 
 
 DIVIDEND_KEYS = ("dividendRate", "trailingAnnualDividendRate")
+DIVIDEND_HISTORY_SOURCE = "yfinance dividends, trailing 12 months"
 
 
-def fetch_annual_dividend(symbol: str, ticker_factory=None) -> dict:
-    """Return Yahoo's annual dividend per share, with the field it came from.
+def _one_year_before(moment: datetime) -> datetime:
+    try:
+        return moment.replace(year=moment.year - 1)
+    except ValueError:
+        return moment.replace(year=moment.year - 1, month=2, day=28)
 
-    A missing dividend is a ``QuoteError``. Zero is a real Yahoo value and is
-    kept. Nothing is invented.
+
+def _dividend_amount(value):
+    if value is None or value == "":
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(amount) or amount < 0:
+        return None
+    return amount
+
+
+def _payments_from_dividends(raw):
+    """Return ``[(timestamp, amount), ...]`` or None when history cannot be read.
+
+    An empty series is history with no payments, not a missing source.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        payments = []
+        for item in raw:
+            if isinstance(item, dict):
+                stamp = item.get("time", item.get("date", item.get("ex_date")))
+                amount = item.get("amount", item.get("dividend", item.get("Dividends")))
+            else:
+                try:
+                    stamp, amount = item
+                except (TypeError, ValueError):
+                    return None
+            payments.append((stamp, amount))
+        return payments
+    items = getattr(raw, "items", None)
+    if callable(items):
+        try:
+            return list(items())
+        except Exception:
+            return None
+    return None
+
+
+def _read_dividend_history(ticker):
+    """Read Yahoo dividend payments. None means the history source was unavailable."""
+    try:
+        raw = ticker.dividends
+    except Exception:
+        return None
+    return _payments_from_dividends(raw)
+
+
+def _trailing_dividend_total(payments, now: datetime):
+    """Sum payments with an ex-date in the trailing 12 months. None if none are usable."""
+    cutoff = _one_year_before(now)
+    total = 0.0
+    saw_payment = False
+    for stamp, raw in payments:
+        amount = _dividend_amount(raw)
+        when = _parse_bar_time(stamp)
+        if amount is None or when is None:
+            continue
+        saw_payment = True
+        if when < cutoff or when > now:
+            continue
+        total += amount
+    if payments and not saw_payment:
+        return None
+    return round(total, 4)
+
+
+def _info_dividend(info):
+    if not info:
+        return None
+    for key in DIVIDEND_KEYS:
+        if key not in info or info.get(key) is None or info.get(key) == "":
+            continue
+        amount = _dividend_amount(info.get(key))
+        # A Yahoo info 0.0 is not trusted: ETFs often report 0 while history has payments.
+        if amount is None or amount <= 0:
+            continue
+        return {
+            "annual_div": round(amount, 4),
+            "source": f"yfinance {key}",
+        }
+    return None
+
+
+def fetch_annual_dividend(symbol: str, ticker_factory=None, now=None) -> dict:
+    """Return the annual dividend per share, with the source it came from.
+
+    The preferred figure is the sum of Yahoo dividend payments whose ex-date
+    falls in the trailing 12 months. Info fields are used only when that
+    history cannot be read. An info value of 0.0 is ignored. A missing
+    dividend is a ``QuoteError``. Nothing is invented.
     """
     cleaned = normalize_symbol(symbol)
     factory = yf.Ticker if ticker_factory is None else ticker_factory
+    moment = _as_eastern(now) if now is not None else datetime.now(EASTERN)
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         try:
             ticker = factory(cleaned)
@@ -176,23 +273,21 @@ def fetch_annual_dividend(symbol: str, ticker_factory=None) -> dict:
             raise
         except Exception as exc:
             raise QuoteError(f"Failed to fetch {cleaned}: {exc}") from exc
+        payments = _read_dividend_history(ticker)
         info = _ticker_info(ticker)
+    if payments is not None:
+        total = _trailing_dividend_total(payments, moment)
+        if total is not None:
+            return {
+                "symbol": cleaned,
+                "annual_div": total,
+                "source": DIVIDEND_HISTORY_SOURCE,
+            }
+    fallback = _info_dividend(info)
+    if fallback is not None:
+        return {"symbol": cleaned, **fallback}
     if not info:
         raise QuoteError(f"Yahoo returned no dividend for {cleaned}: symbol not found")
-    for key in DIVIDEND_KEYS:
-        if key not in info or info.get(key) is None or info.get(key) == "":
-            continue
-        try:
-            amount = float(info.get(key))
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(amount) or amount < 0:
-            continue
-        return {
-            "symbol": cleaned,
-            "annual_div": round(amount, 4),
-            "source": f"yfinance {key}",
-        }
     raise QuoteError(f"Yahoo returned no dividend for {cleaned}")
 
 

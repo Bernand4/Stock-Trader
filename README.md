@@ -19,7 +19,7 @@ do not use it.
 | `tracker.py` | Live gain and loss for the combined book. Stops if any quote fails, so the total is not a partial sum. |
 | `screener.py` | Covered calls. Defaults: 100 shares, strike 10% above the price, premium estimate 2%. Optional minimum price and dividend. Flags or environment variables change the rules. |
 | `alerts.py` | One alert per symbol. Up 10% or more, or down 5% or more, by default. Smaller moves are shown once and are not copied onto the watch list. |
-| `dividends.py` | Annual, quarterly, and monthly income versus the $25 monthly goal. A stored dividend is used as-is. A missing dividend is looked up from Yahoo and labeled, or shown as unknown. |
+| `dividends.py` | Annual, quarterly, and monthly income versus the $25 monthly goal. A stored dividend is used as-is. A missing dividend is the sum of Yahoo payments in the trailing 12 months, labeled `yfinance dividends, trailing 12 months`. Info fields are used only when that history cannot be read. If nothing is available, the row says unknown. |
 | `trades.py` | Trade log. Net cash flow is sells plus covered-call premium, minus buys. |
 | `quotes.py` | Shared quote lookup used by the live scripts. `fetch_last_price` is the latest price. `fetch_closing_quote` is the daily close, with its source and time. |
 | `paper.py` | Paper journal only. Marks open paper longs when a closing quote crosses the stop or target, then prints a scorecard. Dry-run unless `--write`. Does not place orders. |

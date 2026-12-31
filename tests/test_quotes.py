@@ -5,6 +5,7 @@ import pytest
 
 from quotes import (
     CLOSE_SOURCE,
+    DIVIDEND_HISTORY_SOURCE,
     QuoteError,
     fetch_annual_dividend,
     fetch_closing_quote,
@@ -290,7 +291,7 @@ def test_marked_quote_keeps_a_live_last_price():
     assert quote["price"] == 10.13
 
 
-def test_annual_dividend_comes_from_yahoo_and_is_labeled():
+def test_annual_dividend_falls_back_to_info_when_history_is_unavailable():
     ticker = _Ticker(fast={}, info={"dividendRate": 1.25})
     quote = fetch_annual_dividend("EXAMP", _factory(ticker))
     assert quote["annual_div"] == 1.25
@@ -301,3 +302,69 @@ def test_missing_dividend_is_not_invented():
     ticker = _Ticker(fast={}, info={"shortName": "Example"})
     with pytest.raises(QuoteError, match="no dividend"):
         fetch_annual_dividend("DEMO", _factory(ticker))
+
+
+class _DividendTicker:
+    def __init__(self, info=None, dividends=None, dividends_error=False):
+        self._info = info if info is not None else {}
+        self._dividends = dividends
+        self._dividends_error = dividends_error
+
+    @property
+    def info(self):
+        return self._info
+
+    @property
+    def dividends(self):
+        if self._dividends_error:
+            raise RuntimeError("dividends down")
+        return self._dividends
+
+
+def test_schd_like_zero_info_uses_trailing_dividend_history():
+    now = datetime(2026, 12, 30, 19, 22, tzinfo=ET)
+    payments = [
+        (datetime(2025, 12, 10, 9, 30, tzinfo=ET), 0.278),
+        (datetime(2026, 3, 25, 9, 30, tzinfo=ET), 0.257),
+        (datetime(2026, 6, 24, 9, 30, tzinfo=ET), 0.253),
+        (datetime(2026, 9, 23, 9, 30, tzinfo=ET), 0.267),
+        (datetime(2026, 12, 9, 9, 30, tzinfo=ET), 0.280),
+    ]
+    ticker = _DividendTicker(
+        info={"dividendRate": None, "trailingAnnualDividendRate": 0.0, "dividendYield": 2.98},
+        dividends=payments,
+    )
+    quote = fetch_annual_dividend("SCHD", _factory(ticker), now=now)
+    assert quote["annual_div"] == 1.057
+    assert quote["source"] == DIVIDEND_HISTORY_SOURCE
+    assert quote["source"] == "yfinance dividends, trailing 12 months"
+
+
+def test_true_non_payer_with_empty_history_is_zero():
+    ticker = _DividendTicker(
+        info={"trailingAnnualDividendRate": 0.0, "dividendYield": 0.0},
+        dividends=[],
+    )
+    quote = fetch_annual_dividend("CELH", _factory(ticker), now=datetime(2026, 12, 30, tzinfo=ET))
+    assert quote["annual_div"] == 0.0
+    assert quote["source"] == DIVIDEND_HISTORY_SOURCE
+
+
+def test_info_zero_is_not_trusted_when_history_is_unavailable():
+    ticker = _DividendTicker(
+        info={"trailingAnnualDividendRate": 0.0},
+        dividends_error=True,
+    )
+    with pytest.raises(QuoteError, match="no dividend"):
+        fetch_annual_dividend("SCHD", _factory(ticker))
+
+
+def test_history_outside_the_trailing_year_is_not_counted():
+    now = datetime(2026, 12, 30, 19, 22, tzinfo=ET)
+    ticker = _DividendTicker(
+        info={"trailingAnnualDividendRate": 0.0},
+        dividends=[(datetime(2025, 12, 10, 9, 30, tzinfo=ET), 0.278)],
+    )
+    quote = fetch_annual_dividend("SCHD", _factory(ticker), now=now)
+    assert quote["annual_div"] == 0.0
+    assert quote["source"] == DIVIDEND_HISTORY_SOURCE
